@@ -33,100 +33,110 @@ spark = (
 spark.sparkContext.setLogLevel("WARN")
 
 try:
-    # 1. Read the validated Silver dataset.
+    # 1. Read the validated Silver dataset
     silver_df = spark.read.parquet(str(SILVER_PATH))
 
-    print("Silver row count:", silver_df.count())
+    #2 define business conditions
+    is_delivered = col("order_status") == "delivered"
 
-    # 2. Keep delivered orders with both actual delivery
-    # and estimated delivery timestamps.
-    delivered_df = silver_df.filter(
-        (col("order_status") == "delivered")
+    is_missing_delivery_date = (
+        is_delivered 
+        & col("order_delivered_customer_date").isNull()
+    )
+
+    is_eligible = (
+        is_delivered
         & col("order_delivered_customer_date").isNotNull()
-        & col("order_estimated_delivery_date").isNotNull()
+        & col("order_estimated_delivery_date").isNotNull()     
     )
 
-    # 3. Calculate delivery duration and whether delivery was late.
-    delivery_df = (
-        delivered_df
-        .withColumn(
-            "delivery_days",
-            datediff(
-                col("order_delivered_customer_date"),
-                col("order_purchase_timestamp"),
-            ),
-        )
-        .withColumn(
-            "is_late",
+    is_late = (
+        is_eligible
+        &(
             col("order_delivered_customer_date")
-            > col("order_estimated_delivery_date"),
+            > col("order_estimated_delivery_date")
         )
     )
 
-    # 4. Create a business summary.
-    total_orders = silver_df.count()
+    # 3 calculate all business metrics together
+    summary_df = silver_df.agg(
+        count("*").alias("total_orders"),
 
-    delivered_orders = delivery_df.count()
+        count(
+            when(is_delivered,1)
+        ).alias("total_delivered_orders"),
 
-    late_orders = delivery_df.filter(
-        col("is_late") == True
-    ).count()
+        count(
+            when(~is_delivered,1)
+        ).alias("not_delivered_orders"),
 
-    summary_df = delivery_df.agg(
-        count("*").alias("delivered_orders"),
-        spark_sum(
-            when(col("is_late"), 1).otherwise(0)
+        count(
+            when(is_missing_delivery_date, 1)
+        ).alias("missing_delivered_orders"),
+
+        count(
+            when(is_eligible,1)
+        ).alias("eligible_delivered_orders"),
+
+        count(
+            when(is_late,1)
         ).alias("late_delivered_orders"),
-        round(avg("delivery_days"), 2).alias(
-            "avg_delivery_days"
-        ),
+
+        round(
+            avg(
+                when(
+                    is_eligible,
+                    datediff(
+                        col("order_delivered_customer_date"),
+                        col("order_purchase_timestamp")
+                    )
+                )
+            ),
+            2
+        ).alias("avg_delivery_days")
     )
 
-    # 5. Add additional business metrics.
+    # 4 calculate derived metrics
     summary_df = (
         summary_df
         .withColumn(
-            "total_orders",
-            # This is the total across all statuses.
-            # It is added as a literal value below.
-            col("delivered_orders") * 0 + total_orders,
-        )
-        .withColumn(
             "late_delivery_percentage",
-            round(
-                col("late_delivered_orders")
-                * 100.0
-                / col("delivered_orders"),
-                2,
-            ),
+            when(
+                col("eligible_delivered_orders")>0,
+                round(
+                    col("late_delivered_orders")*100.0
+                    / col("eligible_delivered_orders"),
+                    2
+                )
+            )
         )
-        .withColumn(
-            "non_delivered_orders",
-            col("total_orders") - col("delivered_orders"),
-        )
+
         .withColumn(
             "gold_processed_at",
-            current_timestamp(),
+            current_timestamp()
         )
     )
 
-    # 6. Save the Gold dataset.
+    # Inspect the execution plan
+    summary_df.explain()
+
+    # 5 write gold data
     (
         summary_df.write
         .mode("overwrite")
         .parquet(str(GOLD_PATH))
     )
 
-    # 7. Validate the saved result.
+    # 6 validate saved data
     saved_gold_df = spark.read.parquet(str(GOLD_PATH))
 
-    print("\n--- Gold delivery summary ---")
+    print("\n---Gold delivery summary---")
     saved_gold_df.show(truncate=False)
 
-    print("\nGold schema:")
+    print("\n----Gold schema-----")
     saved_gold_df.printSchema()
 
-    print("\nGold output path:", GOLD_PATH)
+    print("\nGold output path:",GOLD_PATH)
 
 finally:
     spark.stop()
